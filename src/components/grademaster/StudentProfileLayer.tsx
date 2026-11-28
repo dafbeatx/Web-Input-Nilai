@@ -13,7 +13,7 @@ import {
   Settings, LogOut, Share2, Trophy, TrendingUp,
   Home, BookOpen, Upload, GraduationCap, Bug, ArrowRight, Info, Scroll,
   Smartphone, Laptop, RefreshCw, Mic, CheckCircle2, XCircle, ChevronDown, ChevronUp, Award,
-  Gamepad2, Camera, Zap, HeartHandshake
+  Gamepad2, Camera, Zap, HeartHandshake, ExternalLink, Send, AlertCircle
 } from 'lucide-react';
 import { 
   LineChart, Line, XAxis, YAxis, Tooltip, 
@@ -132,6 +132,11 @@ export default function StudentProfileLayer({
   const [isEndingSessions, setIsEndingSessions] = useState(false);
   const [showAvatarModal, setShowAvatarModal] = useState(false);
   const [isEquippingAvatar, setIsEquippingAvatar] = useState(false);
+  const [photoClaimStatus, setPhotoClaimStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
+  const [photoClaimError, setPhotoClaimError] = useState('');
+  const [driveRequestEmail, setDriveRequestEmail] = useState('');
+  const [acceptRequestStatus, setAcceptRequestStatus] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
+  const [acceptRequestError, setAcceptRequestError] = useState('');
   
   // Oral Exams States
   const [oralExamRecords, setOralExamRecords] = useState<OralExamRecord[]>([]);
@@ -1400,6 +1405,92 @@ export default function StudentProfileLayer({
   };
 
 
+
+  const DRIVE_PHOTO_FOLDER_URL = 'https://drive.google.com/drive/folders/1mEONL_xhG-oPkk4DYA3XlBCry1njM7AF?usp=sharing';
+
+  const sendPhotoNotify = async (
+    eventType: 'PHOTO_CLAIM' | 'PHOTO_CLAIM_ACCEPT',
+    options?: { keepalive?: boolean; customDriveEmail?: string }
+  ) => {
+    const deviceInfo = typeof window !== 'undefined' ? navigator.userAgent : 'unknown';
+    const boundEmail = studentSummary?.email || studentData?.email || '';
+    const payloadObj = {
+      event: eventType,
+      studentName,
+      className: activeClass,
+      academicYear: activeYear,
+      studentEmail: boundEmail || undefined,
+      driveEmail: options?.customDriveEmail || boundEmail || undefined,
+      username: studentData?.username || undefined,
+      deviceInfo,
+    };
+    const payload = JSON.stringify(payloadObj);
+
+    let serverResponded = false;
+    try {
+      const res = await fetch('/api/telegram/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        keepalive: options?.keepalive ?? false,
+      });
+      serverResponded = true;
+      const data = await res.json().catch(() => ({ ok: res.ok }));
+      if (!res.ok || data.ok === false) {
+        return { ok: false as const, error: data.error || 'Gagal mengirim notifikasi ke Telegram' };
+      }
+      return { ok: true as const };
+    } catch (err) {
+      // Fallback to sendBeacon only if fetch failed before receiving a server response.
+      if (!serverResponded && options?.keepalive && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        const queued = navigator.sendBeacon(
+          '/api/telegram/notify',
+          new Blob([payload], { type: 'application/json' })
+        );
+        if (queued) {
+          return { ok: true as const };
+        }
+      }
+      const message = err instanceof Error ? err.message : 'Gagal mengirim notifikasi ke Telegram';
+      return { ok: false as const, error: message };
+    }
+  };
+
+  const handleOpenPhotoClaimDrive = () => {
+    setPhotoClaimStatus('sending');
+    setPhotoClaimError('');
+    // Keep native anchor navigation unblocked so mobile browsers do not treat Drive as a popup.
+    void sendPhotoNotify('PHOTO_CLAIM', {
+      keepalive: true,
+      customDriveEmail: driveRequestEmail.trim() || undefined,
+    }).then((result) => {
+      if (result.ok) {
+        setPhotoClaimStatus('sent');
+      } else {
+        setPhotoClaimStatus('error');
+        setPhotoClaimError(result.error || 'Gagal mengirim info ke Telegram');
+      }
+    });
+  };
+
+  const handleRequestPhotoAccept = async () => {
+    if (acceptRequestStatus === 'sending') return;
+    setAcceptRequestStatus('sending');
+    setAcceptRequestError('');
+
+    const result = await sendPhotoNotify('PHOTO_CLAIM_ACCEPT', {
+      customDriveEmail: driveRequestEmail.trim() || undefined,
+    });
+
+    if (result.ok) {
+      setAcceptRequestStatus('sent');
+      setToast({ message: 'Permintaan accept foto sudah dikirim ke Telegram Admin.', type: 'success' });
+    } else {
+      setAcceptRequestStatus('error');
+      setAcceptRequestError(result.error || 'Gagal mengirim permintaan ke Telegram.');
+      setToast({ message: 'Gagal mengirim ke Telegram. Coba kirim ulang.', type: 'error' });
+    }
+  };
 
   const handleSendBugReport = async () => {
     if (!bugDescription.trim() || isSendingBug) return;
@@ -3315,37 +3406,105 @@ export default function StudentProfileLayer({
 
               {/* Klaim Foto Profil (Hanya untuk Siswa) */}
               {!isAdmin && !isParent && (
-                <div className="p-4 bg-indigo-50/80 border border-indigo-200/80 rounded-xl text-left shadow-sm animate-in fade-in duration-200">
-                  <h4 className="text-indigo-950 font-bold text-xs uppercase tracking-wider font-outfit flex items-center gap-1.5">
-                    📸 Klaim Foto Profil Siswa
-                  </h4>
-                  <p className="text-slate-600 text-xs font-medium mt-1 leading-normal">
-                    Silakan klik tombol di bawah untuk mengklaim foto profil resmi Anda di folder Google Drive bersama.
-                  </p>
-                  <button
-                    onClick={async () => {
-                      // Kirim notifikasi tracking ke Telegram
-                      try {
-                        const deviceInfo = typeof window !== 'undefined' ? navigator.userAgent : 'unknown';
-                        await fetch('/api/telegram/notify', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({
-                            event: 'PHOTO_CLAIM',
-                            message: `📸 <b>KLAIM FOTO SISWA</b>\n\n👤 Siswa: <b>${studentName}</b>\n🏫 Kelas: <b>${activeClass}</b>\n📅 Tahun Ajaran: <b>${activeYear}</b>\n📱 Perangkat: <code>${deviceInfo}</code>\n\nSiswa telah mengklik tombol klaim foto dan diarahkan ke Google Drive.`,
-                          }),
-                        });
-                      } catch (err) {
-                        console.error('Failed to send Telegram tracking:', err);
-                      }
-                      
-                      // Redirect ke link Google Drive
-                      window.open('https://drive.google.com/drive/folders/1mEONL_xhG-oPkk4DYA3XlBCry1njM7AF?usp=sharing', '_blank');
-                    }}
-                    className="w-full mt-3 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm transition-all active:scale-[0.99] cursor-pointer"
+                <div className="p-4 bg-indigo-50/80 border border-indigo-300 rounded-xl text-left shadow-sm space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                      <Camera size={18} />
+                    </div>
+                    <div className="min-w-0">
+                      <h4 className="text-indigo-950 font-bold text-xs uppercase tracking-wider font-outfit">
+                        Klaim Foto Profil Siswa
+                      </h4>
+                      <p className="text-slate-700 text-xs font-medium mt-1 leading-normal">
+                        Buka folder Google Drive resmi untuk mengklaim foto profil Anda. Akses dari sini otomatis dilaporkan ke Telegram Admin.
+                      </p>
+                    </div>
+                  </div>
+
+                  <a
+                    href={DRIVE_PHOTO_FOLDER_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={handleOpenPhotoClaimDrive}
+                    className="w-full min-h-[44px] px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 shadow-sm transition-colors active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:ring-offset-2"
                   >
-                    Klaim Foto Sekarang 🚀
-                  </button>
+                    <ExternalLink size={15} />
+                    <span>Buka Folder Foto di Google Drive</span>
+                  </a>
+
+                  {photoClaimStatus === 'sending' && (
+                    <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-white border border-slate-500 text-slate-800 text-xs font-medium">
+                      <Loader2 size={14} className="animate-spin text-indigo-600 shrink-0" />
+                      <span>Mengirim info buka Drive ke Telegram Admin...</span>
+                    </div>
+                  )}
+
+                  {photoClaimStatus === 'sent' && (
+                    <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-600 text-emerald-900 text-xs font-semibold">
+                      <CheckCircle2 size={14} className="text-emerald-700 shrink-0" />
+                      <span>Info buka Drive sudah masuk ke Telegram Admin.</span>
+                    </div>
+                  )}
+
+                  {photoClaimStatus === 'error' && (
+                    <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-600 text-rose-900 text-xs font-semibold">
+                      <AlertCircle size={14} className="text-rose-700 shrink-0 mt-0.5" />
+                      <span>{photoClaimError || 'Notifikasi otomatis gagal terkirim.'} Gunakan tombol konfirmasi di bawah.</span>
+                    </div>
+                  )}
+
+                  <div className="pt-3 border-t border-indigo-300 space-y-2.5">
+                    <div>
+                      <label htmlFor="drive-request-email" className="block text-[11px] font-bold text-indigo-950">
+                        Drive meminta izin akses (accept)?
+                      </label>
+                      <p className="text-[11px] text-slate-700 mt-0.5 leading-snug">
+                        Setelah menekan minta akses di Drive, kirim konfirmasi ini agar Admin tahu nama dan email Google Anda di Telegram.
+                      </p>
+                    </div>
+
+                    <input
+                      id="drive-request-email"
+                      type="email"
+                      value={driveRequestEmail}
+                      onChange={(e) => setDriveRequestEmail(e.target.value)}
+                      placeholder={studentSummary?.email || (studentData?.email as string) || 'Email Google di Drive (opsional)'}
+                      className="w-full min-h-[44px] px-3 py-2 bg-white border border-slate-500 rounded-xl text-xs font-medium text-slate-900 placeholder:text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 focus-visible:border-indigo-600"
+                    />
+
+                    <button
+                      type="button"
+                      onClick={handleRequestPhotoAccept}
+                      disabled={acceptRequestStatus === 'sending'}
+                      className="w-full min-h-[44px] px-4 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white rounded-xl text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition-colors active:scale-[0.99] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 focus-visible:ring-offset-2"
+                    >
+                      {acceptRequestStatus === 'sending' ? (
+                        <>
+                          <Loader2 size={14} className="animate-spin" />
+                          <span>Mengirim ke Telegram...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send size={14} />
+                          <span>Kirim Permintaan Accept ke Admin</span>
+                        </>
+                      )}
+                    </button>
+
+                    {acceptRequestStatus === 'sent' && (
+                      <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-600 text-emerald-900 text-xs font-semibold">
+                        <CheckCircle2 size={14} className="text-emerald-700 shrink-0" />
+                        <span>Permintaan accept sudah dikirim ke Telegram Admin.</span>
+                      </div>
+                    )}
+
+                    {acceptRequestStatus === 'error' && (
+                      <div className="flex items-start gap-2 px-3 py-2 rounded-lg bg-rose-50 border border-rose-600 text-rose-900 text-xs font-semibold">
+                        <AlertCircle size={14} className="text-rose-700 shrink-0 mt-0.5" />
+                        <span>{acceptRequestError || 'Gagal mengirim permintaan ke Telegram.'}</span>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 

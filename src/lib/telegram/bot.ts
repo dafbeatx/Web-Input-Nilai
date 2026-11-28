@@ -1,23 +1,108 @@
 import { supabase } from '@/lib/supabase/client';
 
-const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
-const ADMIN_CHAT_ID = process.env.TELEGRAM_ADMIN_CHAT_ID || '';
-const API_BASE = `https://api.telegram.org/bot${BOT_TOKEN}`;
-
-export function isAdmin(chatId: number | string): boolean {
-  return String(chatId) === ADMIN_CHAT_ID;
+export interface TelegramApiResponse {
+  ok: boolean;
+  description?: string;
+  error_code?: number;
+  result?: unknown;
 }
 
-export async function sendMessage(chatId: number | string, text: string, parseMode: string = 'HTML') {
-  await fetch(`${API_BASE}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
+function getBotToken(): string {
+  return (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+}
+
+function getAdminChatId(): string {
+  return (process.env.TELEGRAM_ADMIN_CHAT_ID || process.env.TELEGRAM_CHAT_ID || '').trim();
+}
+
+function getApiBase(): string {
+  return `https://api.telegram.org/bot${getBotToken()}`;
+}
+
+function stripHtmlTags(text: string): string {
+  return text
+    .replace(/<\/?(b|strong|i|em|u|ins|s|strike|del|code|pre|a)(\s+[^>]*)?>/gi, '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+export function isAdmin(chatId: number | string): boolean {
+  const adminId = getAdminChatId();
+  return Boolean(adminId) && String(chatId).trim() === adminId;
+}
+
+export async function sendMessage(
+  chatId: number | string,
+  text: string,
+  parseMode: string = 'HTML'
+): Promise<TelegramApiResponse> {
+  const botToken = getBotToken();
+  const targetChatId = String(chatId || '').trim();
+
+  if (!botToken || !targetChatId) {
+    const errRes: TelegramApiResponse = {
+      ok: false,
+      error_code: 500,
+      description: !botToken ? 'TELEGRAM_BOT_TOKEN is missing' : 'Telegram chat ID is missing',
+    };
+    console.error('[Telegram] Cannot sendMessage:', errRes.description);
+    return errRes;
+  }
+
+  try {
+    const payload: Record<string, unknown> = {
+      chat_id: targetChatId,
       text,
-      parse_mode: parseMode,
-    }),
-  });
+    };
+    if (parseMode) {
+      payload.parse_mode = parseMode;
+    }
+
+    const res = await fetch(`${getApiBase()}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+
+    const data = (await res.json().catch(() => ({
+      ok: res.ok,
+      error_code: res.status,
+      description: res.statusText || 'Invalid JSON response from Telegram',
+    }))) as TelegramApiResponse;
+
+    // Retry once without parse_mode so HTML formatting glitches never drop admin notifications.
+    if (!data.ok && parseMode && (data.error_code === 400 || /parse entities/i.test(data.description || ''))) {
+      console.warn('[Telegram] HTML parse failed, retrying as plain text:', data.description);
+      const fallbackRes = await fetch(`${getApiBase()}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: targetChatId,
+          text: stripHtmlTags(text),
+        }),
+      });
+      const fallbackData = (await fallbackRes.json().catch(() => ({
+        ok: fallbackRes.ok,
+        error_code: fallbackRes.status,
+        description: fallbackRes.statusText,
+      }))) as TelegramApiResponse;
+
+      if (!fallbackData.ok) {
+        console.error('[Telegram] Fallback sendMessage failed:', fallbackData);
+      }
+      return fallbackData;
+    }
+
+    if (!data.ok) {
+      console.error('[Telegram] sendMessage failed:', data);
+    }
+    return data;
+  } catch (err) {
+    const description = err instanceof Error ? err.message : 'Network error sending Telegram message';
+    console.error('[Telegram] sendMessage exception:', description);
+    return { ok: false, error_code: 500, description };
+  }
 }
 
 export async function sendInlineKeyboard(
@@ -25,7 +110,7 @@ export async function sendInlineKeyboard(
   text: string,
   keyboard: { text: string; callback_data: string }[][]
 ) {
-  const res = await fetch(`${API_BASE}/sendMessage`, {
+  const res = await fetch(`${getApiBase()}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -44,7 +129,7 @@ export async function editMessageText(
   text: string,
   keyboard?: { text: string; callback_data: string }[][]
 ) {
-  const payload: any = {
+  const payload: Record<string, unknown> = {
     chat_id: chatId,
     message_id: messageId,
     text,
@@ -53,7 +138,7 @@ export async function editMessageText(
   if (keyboard) {
     payload.reply_markup = { inline_keyboard: keyboard };
   }
-  const res = await fetch(`${API_BASE}/editMessageText`, {
+  const res = await fetch(`${getApiBase()}/editMessageText`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -62,7 +147,7 @@ export async function editMessageText(
 }
 
 export async function answerCallbackQuery(callbackQueryId: string, text?: string) {
-  await fetch(`${API_BASE}/answerCallbackQuery`, {
+  await fetch(`${getApiBase()}/answerCallbackQuery`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -93,25 +178,67 @@ export async function sendPhoto(
   chatId: number | string,
   photo: string | Blob,
   caption?: string
-) {
-  const formData = new FormData();
-  formData.append('chat_id', String(chatId));
-  
-  // Telegram requires a filename when sending a blob/buffer
-  if (typeof photo !== 'string') {
-    formData.append('photo', photo, 'student_photo.jpg');
-  } else {
-    formData.append('photo', photo);
+): Promise<TelegramApiResponse> {
+  const botToken = getBotToken();
+  const targetChatId = String(chatId || '').trim();
+
+  if (!botToken || !targetChatId) {
+    const errRes: TelegramApiResponse = {
+      ok: false,
+      error_code: 500,
+      description: !botToken ? 'TELEGRAM_BOT_TOKEN is missing' : 'Telegram chat ID is missing',
+    };
+    console.error('[Telegram] Cannot sendPhoto:', errRes.description);
+    return errRes;
   }
 
-  if (caption) formData.append('caption', caption);
-  formData.append('parse_mode', 'HTML');
+  const buildFormData = (useHtml: boolean) => {
+    const formData = new FormData();
+    formData.append('chat_id', targetChatId);
+    if (typeof photo !== 'string') {
+      formData.append('photo', photo, 'student_photo.jpg');
+    } else {
+      formData.append('photo', photo);
+    }
+    if (caption) {
+      formData.append('caption', useHtml ? caption : stripHtmlTags(caption));
+    }
+    if (useHtml) {
+      formData.append('parse_mode', 'HTML');
+    }
+    return formData;
+  };
 
-  const res = await fetch(`${API_BASE}/sendPhoto`, {
-    method: 'POST',
-    body: formData,
-  });
-  return res.json();
+  try {
+    const res = await fetch(`${getApiBase()}/sendPhoto`, {
+      method: 'POST',
+      body: buildFormData(true),
+    });
+    const data = (await res.json().catch(() => ({
+      ok: res.ok,
+      error_code: res.status,
+      description: res.statusText || 'Invalid JSON response from Telegram',
+    }))) as TelegramApiResponse;
+
+    if (!data.ok && caption && (data.error_code === 400 || /parse entities/i.test(data.description || ''))) {
+      console.warn('[Telegram] Photo caption HTML parse failed, retrying as plain text:', data.description);
+      const fallbackRes = await fetch(`${getApiBase()}/sendPhoto`, {
+        method: 'POST',
+        body: buildFormData(false),
+      });
+      return (await fallbackRes.json().catch(() => ({
+        ok: fallbackRes.ok,
+        error_code: fallbackRes.status,
+        description: fallbackRes.statusText,
+      }))) as TelegramApiResponse;
+    }
+
+    return data;
+  } catch (err) {
+    const description = err instanceof Error ? err.message : 'Network error sending Telegram photo';
+    console.error('[Telegram] sendPhoto exception:', description);
+    return { ok: false, error_code: 500, description };
+  }
 }
 
 export async function sendDocument(
@@ -127,19 +254,28 @@ export async function sendDocument(
     formData.append('caption', caption);
     formData.append('parse_mode', 'HTML');
   }
-  const res = await fetch(`${API_BASE}/sendDocument`, {
+  const res = await fetch(`${getApiBase()}/sendDocument`, {
     method: 'POST',
     body: formData,
   });
   return res.json();
 }
 
-export async function sendAdminNotification(text: string, photo?: string | Blob) {
-  if (!ADMIN_CHAT_ID) return;
-  if (photo) {
-    return sendPhoto(ADMIN_CHAT_ID, photo, text);
+export async function sendAdminNotification(text: string, photo?: string | Blob): Promise<TelegramApiResponse> {
+  const adminChatId = getAdminChatId();
+  if (!adminChatId) {
+    const errRes: TelegramApiResponse = {
+      ok: false,
+      error_code: 500,
+      description: 'TELEGRAM_ADMIN_CHAT_ID / TELEGRAM_CHAT_ID is not configured',
+    };
+    console.error('[Telegram] sendAdminNotification aborted:', errRes.description);
+    return errRes;
   }
-  return sendMessage(ADMIN_CHAT_ID, text);
+  if (photo) {
+    return sendPhoto(adminChatId, photo, text);
+  }
+  return sendMessage(adminChatId, text);
 }
 
 export { supabase };
